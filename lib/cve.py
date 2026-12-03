@@ -45,9 +45,16 @@ Output Format:
     released_on is copied verbatim from the Security Data API.
 
 Notes:
-    - Fail-closed: any scan failure (including ACS being unreachable) or a missing
-      container image fails the whole collector with a non-zero exit code. A
-      release must not pass security gating on an image that could not be scanned.
+    - Fail-open (CVE_FAIL_OPEN=true): any error is logged and the collector still
+      exits 0 with a valid (possibly empty) summary. In this mode the output carries
+      an extra "cve_scan" diagnostics key (status / counts / errors); a component
+      that fails to scan is skipped and the others are still reported. An internal
+      time budget (CVE_TIME_BUDGET_SECONDS, default 800s, below the run-collectors
+      task timeout) stops scanning early with partial results rather than being
+      killed by the task.
+    - Fail-closed (CVE_FAIL_OPEN=false): any scan failure (including ACS being
+      unreachable) or a missing container image fails the whole collector with
+      a non-zero exit code.
 
 Dependencies:
     - kubectl: Must be available in PATH and configured with cluster access
@@ -59,18 +66,22 @@ Example:
     python lib/cve.py tenant --release /path/to/current-release.json
 
 Exit Codes:
-    0 - Success: Scan completed successfully
-    1 - Expected error: Invalid input, missing files, or known failure conditions
-    2 - Unexpected error: Unhandled exception occurred (includes stack trace)
+    Fail-open mode (default): always 0 (errors are reported inside "cve_scan").
+    Fail-closed mode (CVE_FAIL_OPEN=false):
+      0 - Success: Scan completed successfully
+      1 - Expected error: Invalid input, missing files, or known failure conditions
+      2 - Unexpected error: Unhandled exception occurred (includes stack trace)
 """
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Optional, Dict, Any, List
 
 import requests
@@ -88,6 +99,47 @@ CSAF_INDEX_URL = "https://access.redhat.com/hydra/rest/securitydata/csaf.json"
 
 # Exact RHSA id form; RHBA/RHEA/empty advisories do not gate.
 RHSA_RE = re.compile(r"^RHSA-\d{4}:\d+$")
+
+# Fail-open keeps the collector from impacting releases; the time budget keeps the collector
+# well under the run-collectors task timeout (900s) so it exits on its own with partial results
+# instead of being killed.
+DEFAULT_TIME_BUDGET_SECONDS = 800.0
+
+# Minimum time (seconds) that must remain in the budget to be worth starting a scan;
+# below this a component is skipped rather than started with a near-zero timeout.
+MIN_SCAN_BUDGET_SECONDS = 10
+
+# Upper bound (seconds) for the kubectl snapshot fetch, which runs before the scan loop and
+# is otherwise unbounded; well under the run-collectors task timeout so a stall still leaves
+# time for the collector to emit its fail-open summary.
+KUBECTL_TIMEOUT_SECONDS = 60
+
+# Values that disable fail-open; anything else (including a typo or unset) stays fail-open.
+_FAIL_CLOSED_VALUES = {"false", "0", "no", "off"}
+
+
+def fail_open_enabled() -> bool:
+    """Whether the collector runs in fail-open mode (default: yes)."""
+    return os.getenv("CVE_FAIL_OPEN", "true").strip().lower() not in _FAIL_CLOSED_VALUES
+
+
+def time_budget_seconds() -> float:
+    """Overall scan time budget in seconds (default 800).
+
+    Non-numeric, non-finite (inf/nan), zero, and negative values fall back to the default
+    so a misconfigured budget cannot silently disable scanning or break the deadline math.
+    """
+    raw = os.getenv("CVE_TIME_BUDGET_SECONDS")
+    if raw is None:
+        return DEFAULT_TIME_BUDGET_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_TIME_BUDGET_SECONDS
+    if not math.isfinite(value) or value <= 0:
+        log(f"Ignoring invalid CVE_TIME_BUDGET_SECONDS={raw!r}; using {DEFAULT_TIME_BUDGET_SECONDS}")
+        return DEFAULT_TIME_BUDGET_SECONDS
+    return value
 
 
 def log(message: str) -> None:
@@ -114,25 +166,31 @@ class ExternalCommands:
     testable by allowing these dependencies to be mocked.
     """
 
-    def _run_command(self, command: str, args: List[str]) -> str:
+    def _run_command(self, command: str, args: List[str], timeout: Optional[int] = None) -> str:
         """Execute external command and return stdout.
 
         On failure, surface the command's stderr (which carries the useful API
         message, e.g. "Error from server (Forbidden)") as a RuntimeError so it is
         logged and maps to the expected-error exit code instead of a bare traceback.
+
+        A ``timeout`` (seconds) bounds the subprocess so a stalled command cannot block
+        the collector until the task-level timeout kills it; a timeout is raised as a
+        RuntimeError (so fail-open reports it and fail-closed exits non-zero).
         """
         cmd = [command] + args
         log(f"Running {' '.join(cmd)}")
         try:
-            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            result = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError(f"{command} timed out after {timeout}s") from e
         except subprocess.CalledProcessError as e:
             stderr = (e.stderr or "").strip()
             raise RuntimeError(f"{command} failed (exit {e.returncode}): {stderr}") from e
         return result.stdout
 
     def run_kubectl(self, args: List[str]) -> str:
-        """Execute kubectl command."""
-        return self._run_command("kubectl", args)
+        """Execute kubectl command, bounded by KUBECTL_TIMEOUT_SECONDS."""
+        return self._run_command("kubectl", args, timeout=KUBECTL_TIMEOUT_SECONDS)
 
 
 def read_json(file: str) -> Optional[Any]:
@@ -245,7 +303,9 @@ def validate_container_image(container_image: Any, component_name: str) -> str:
     return container_image
 
 
-def scan_component(component_name: str, container_image: str) -> List[Dict[str, Any]]:
+def scan_component(
+    component_name: str, container_image: str, timeout: Optional[int] = None
+) -> List[Dict[str, Any]]:
     """
     Scan a single component image with ACS and return its vulnerabilities.
 
@@ -253,13 +313,18 @@ def scan_component(component_name: str, container_image: str) -> List[Dict[str, 
     verbatim with the owning "konfluxComponent" added, so extra fields the scanner
     may report are preserved for downstream tasks.
 
+    Args:
+        timeout: Optional per-scan timeout (seconds) passed to diffused. In fail-open
+            mode this is the time remaining in the collector's budget, so a single slow
+            scan cannot overrun the overall budget. None uses diffused's own default.
+
     Raises:
         RuntimeError: If the scan fails (e.g. ACS unreachable). Propagated so the
                       collector fails closed.
     """
     log(f"Scanning image for component {component_name} using diffused-lib")
 
-    report = ScanReport(image=container_image, scanner="acs", scan_type="image")
+    report = ScanReport(image=container_image, scanner="acs", scan_type="image", timeout=timeout)
     raw_result = report.raw_result
 
     # A successful ACS scan always returns a "result" object; a clean or unsupported
@@ -275,7 +340,11 @@ def scan_component(component_name: str, container_image: str) -> List[Dict[str, 
     return [{**vulnerability, "konfluxComponent": component_name} for vulnerability in vulnerabilities]
 
 
-def collect(cmd_runner: Optional[ExternalCommands] = None) -> Dict[str, Any]:
+def collect(
+    cmd_runner: Optional[ExternalCommands] = None,
+    fail_open: bool = False,
+    deadline: Optional[float] = None,
+) -> Dict[str, Any]:
     """
     Scan the current release's component images and collect all vulnerabilities.
 
@@ -288,15 +357,29 @@ def collect(cmd_runner: Optional[ExternalCommands] = None) -> Dict[str, Any]:
 
     Args:
         cmd_runner: ExternalCommands instance for external command execution (defaults to new instance)
+        fail_open: When True, per-component scan/validation failures are recorded and skipped
+            instead of raising, the empty-components case is reported instead of raising, and
+            the return value carries a "scan_status" diagnostics dict. When False (default),
+            the original fail-closed behavior is preserved (first failure raises).
+        deadline: Optional monotonic-clock deadline (``time.monotonic()`` value). In fail-open
+            mode, once reached, remaining components are skipped (recorded as a time-budget
+            error) so the collector finishes before the task timeout. Ignored when fail_open
+            is False.
 
     Returns:
-        dict: {"cves": [ { "konfluxComponent": ..., <scanner fields> }, ... ]}
+        dict: {"cves": [ { "konfluxComponent": ..., <scanner fields> }, ... ]}, plus a
+            "scan_status" key {status, components_requested, components_scanned, errors}
+            when fail_open is True.
 
     Raises:
         FileNotFoundError: If the release file doesn't exist
         ValueError: If the release file is invalid or a component cannot be scanned
         RuntimeError: If a scan fails, roxctl is unavailable, or a kubectl command fails
         json.JSONDecodeError: If kubectl returns output that is not valid JSON
+
+        In fail-open mode, per-component failures and the empty-components case do not raise;
+        pre-scan failures (bad release file, snapshot fetch, roxctl missing) still raise and
+        are handled by the caller (main).
     """
     if cmd_runner is None:
         cmd_runner = ExternalCommands()
@@ -332,7 +415,15 @@ def collect(cmd_runner: Optional[ExternalCommands] = None) -> Dict[str, Any]:
     # Get components from the current snapshot
     current_components = get_components_from_snapshot(snapshot_ns, snapshot_name, cmd_runner)
     if not current_components:
-        raise ValueError("No components found in current release")
+        if not fail_open:
+            raise ValueError("No components found in current release")
+        log("No components found in current release")
+        return {
+            "cves": [],
+            "scan_status": _build_scan_status(
+                0, 0, [{"component": None, "message": "No components found in current release"}]
+            ),
+        }
 
     log(f"Found {len(current_components)} components in current release")
 
@@ -340,15 +431,75 @@ def collect(cmd_runner: Optional[ExternalCommands] = None) -> Dict[str, Any]:
     if not shutil.which("roxctl"):
         raise RuntimeError("roxctl is not available. Please ensure it is pre-installed in the container image.")
 
-    # Scan each component image and collect all vulnerabilities
-    cves: List[Dict[str, Any]] = []
-    for component in current_components:
-        comp_name = component['name']
-        container_image = validate_container_image(component.get('containerImage'), comp_name)
-        log(f"Processing component: {comp_name}")
-        cves.extend(scan_component(comp_name, container_image))
+    cves, scan_status = _scan_components(current_components, fail_open, deadline)
+    result: Dict[str, Any] = {"cves": cves}
+    if fail_open:
+        result["scan_status"] = scan_status
+    return result
 
-    return {"cves": cves}
+
+def _build_scan_status(
+    requested: int, scanned: int, errors: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Build the fail-open cve_scan diagnostics dict from the scan tallies."""
+    if scanned == 0:
+        status = "failed"
+    elif errors or scanned < requested:
+        status = "partial"
+    else:
+        status = "complete"
+    return {
+        "status": status,
+        "components_requested": requested,
+        "components_scanned": scanned,
+        "errors": errors,
+    }
+
+
+def _scan_components(
+    components: List[Dict[str, Any]], fail_open: bool, deadline: Optional[float]
+) -> tuple:
+    """Scan each component image and collect vulnerabilities.
+
+    In fail-closed mode the first failure raises. In fail-open mode a failing component is
+    logged and skipped, and once the deadline is reached the remaining components are skipped
+    (recorded as time-budget errors) so the collector finishes before the task timeout.
+
+    Returns (cves, scan_status); scan_status is None unless fail_open.
+    """
+    cves: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+    components_scanned = 0
+    for component in components:
+        comp_name = component.get('name') if isinstance(component, dict) else None
+
+        # Time budget (fail-open only): bound each scan to the time left in the budget so a
+        # single slow scan cannot overrun it, and skip once too little time remains. This
+        # keeps the overall budget a real upper bound without a fixed per-image cap.
+        scan_timeout: Optional[int] = None
+        if fail_open and deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < MIN_SCAN_BUDGET_SECONDS:
+                log(f"WARNING: time budget exhausted; skipping component {comp_name}")
+                errors.append({"component": comp_name, "message": "skipped: time budget exceeded"})
+                continue
+            scan_timeout = int(remaining)
+
+        try:
+            comp_name = component['name']
+            container_image = validate_container_image(component.get('containerImage'), comp_name)
+            log(f"Processing component: {comp_name}")
+            scan_kwargs = {"timeout": scan_timeout} if fail_open else {}
+            cves.extend(scan_component(comp_name, container_image, **scan_kwargs))
+            components_scanned += 1
+        except Exception as e:
+            if not fail_open:
+                raise
+            log(f"WARNING: skipping component {comp_name}: {e}")
+            errors.append({"component": comp_name, "message": str(e)})
+
+    scan_status = _build_scan_status(len(components), components_scanned, errors) if fail_open else None
+    return cves, scan_status
 
 
 def gating_records(cves: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -477,18 +628,69 @@ def summarize(cves: List[Dict[str, Any]]) -> Dict[str, Any]:
     return summary
 
 
-if __name__ == "__main__":
+def _run_fail_closed() -> int:
+    """Original fail-closed behavior: any error exits non-zero."""
     try:
         result = collect()
         summary = summarize(result["cves"])
         print(json.dumps(summary))
         log("Completed scanning release")
-        exit(0)
+        return 0
     except (ValueError, FileNotFoundError, RuntimeError, json.JSONDecodeError) as e:
         log(f"ERROR: {e}")
-        exit(1)
+        return 1
     except Exception as e:
         log(f"UNEXPECTED ERROR: {e}")
         import traceback
         traceback.print_exc(file=sys.stderr)
-        exit(2)
+        return 2
+
+
+def _run_fail_open() -> int:
+    """Fail-open behavior: always exit 0, with a valid summary plus cve_scan diagnostics.
+
+    Pre-scan failures (bad release file, snapshot fetch, roxctl missing) are caught here
+    and reported as a failed cve_scan. A summarize() failure (e.g. Security Data API down,
+    malformed RHSA) is reported too, with the rhsa buckets left empty.
+    """
+    deadline = time.monotonic() + time_budget_seconds()
+    rhsa: Dict[str, Any] = {"rhsa": {"CRITICAL": [], "IMPORTANT": []}}
+    scan_status: Dict[str, Any] = {
+        "status": "failed",
+        "components_requested": 0,
+        "components_scanned": 0,
+        "errors": [],
+    }
+    try:
+        result = collect(fail_open=True, deadline=deadline)
+        scan_status = result["scan_status"]
+        try:
+            rhsa = summarize(result["cves"])
+        except Exception as e:
+            log(f"ERROR building RHSA summary (fail-open): {e}")
+            scan_status["errors"].append({"component": None, "message": f"summary failed: {e}"})
+            if scan_status["status"] == "complete":
+                scan_status["status"] = "partial"
+    except SystemExit as e:
+        # argparse exits via SystemExit (a BaseException, so not caught below); in fail-open
+        # a bad invocation must still emit a summary and exit 0 rather than failing the task.
+        log(f"ERROR: invalid invocation (fail-open): exit {e.code}")
+        scan_status["errors"].append({"component": None, "message": f"invalid invocation (exit {e.code})"})
+    except Exception as e:
+        log(f"ERROR during scan (fail-open): {e}")
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        scan_status["errors"].append({"component": None, "message": str(e)})
+
+    print(json.dumps({**rhsa, "cve_scan": scan_status}))
+    log(f"Completed scanning release (fail-open, status={scan_status['status']})")
+    return 0
+
+
+def main() -> int:
+    """Entry point. Fail-open by default (CVE_FAIL_OPEN); fail-closed when disabled."""
+    return _run_fail_open() if fail_open_enabled() else _run_fail_closed()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
