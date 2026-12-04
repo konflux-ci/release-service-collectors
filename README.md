@@ -133,10 +133,37 @@ $ python lib/cve.py <tenant/managed> \
 Both buckets are always present (empty list when nothing is found). Each RHSA appears
 once, in the bucket of the most severe CVE severity present for it; CVE ids and
 Konflux components are deduped and sorted; `released_on` is copied verbatim from the
-Security Data API. The collector fails closed: any scan failure (including ACS being
-unreachable), a missing container image, or an RHSA with no Security Data API entry
-fails the whole collector, so a release cannot pass on an image that could not be
-scanned and graded.
+Security Data API.
+
+**Fail-open (default).** By default (`CVE_FAIL_OPEN=true`) the collector must not impact
+the release: any error (a scan failure or ACS being unreachable, a missing container
+image, an RHSA with no Security Data API entry, etc.) is logged and the collector still
+exits 0 with a valid — possibly empty — `rhsa` summary. In this mode the output carries an
+extra `cve_scan` diagnostics key so a consumer can tell an incomplete scan from a clean
+one; **empty `rhsa` buckets do not mean "no vulnerabilities" unless `cve_scan.status` is
+`complete`**:
+
+```json
+{
+    "rhsa": {"CRITICAL": [], "IMPORTANT": []},
+    "cve_scan": {
+        "status": "complete | partial | failed",
+        "components_requested": 3,
+        "components_scanned": 2,
+        "errors": [{"component": "my-component", "message": "..."}]
+    }
+}
+```
+
+A component that fails to scan is skipped and the others are still reported. An internal
+time budget (`CVE_TIME_BUDGET_SECONDS`, default 800s, below the run-collectors task
+timeout) bounds each scan to the time remaining and stops early with partial results
+rather than letting the task timeout kill the process.
+
+**Fail-closed (`CVE_FAIL_OPEN=false`).** Restores the original behavior: any scan failure
+(including ACS being unreachable), a missing container image, or an RHSA with no Security
+Data API entry fails the whole collector with a non-zero exit code (and no `cve_scan`
+key), so a release cannot pass on an image that could not be scanned and graded.
 
 ### Gitlog CVE
 

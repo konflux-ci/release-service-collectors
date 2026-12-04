@@ -83,9 +83,10 @@ mock_raw_result = {
 # ExternalCommands
 
 def test_run_kubectl_success(monkeypatch):
-    def mock_subprocess_run(cmd, check, capture_output, text):
+    def mock_subprocess_run(cmd, check, capture_output, text, timeout):
         assert cmd[0] == "kubectl"
         assert cmd[1:] == ["get", "pods"]
+        assert timeout == cve.KUBECTL_TIMEOUT_SECONDS  # kubectl is bounded by a timeout
         return MockCompletedProcess(returncode=0, stdout='{"items": []}', stderr="")
 
     monkeypatch.setattr("subprocess.run", mock_subprocess_run)
@@ -95,13 +96,24 @@ def test_run_kubectl_success(monkeypatch):
 def test_run_command_surfaces_stderr_as_runtime_error(monkeypatch):
     import subprocess
 
-    def mock_subprocess_run(cmd, check, capture_output, text):
+    def mock_subprocess_run(cmd, check, capture_output, text, timeout):
         raise subprocess.CalledProcessError(
             returncode=1, cmd=cmd, stderr="Error from server (Forbidden)"
         )
 
     monkeypatch.setattr("subprocess.run", mock_subprocess_run)
     with pytest.raises(RuntimeError, match="Error from server \\(Forbidden\\)"):
+        ExternalCommands().run_kubectl(["get", "snapshot", "x"])
+
+
+def test_run_kubectl_timeout_as_runtime_error(monkeypatch):
+    import subprocess
+
+    def mock_subprocess_run(cmd, check, capture_output, text, timeout):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+    monkeypatch.setattr("subprocess.run", mock_subprocess_run)
+    with pytest.raises(RuntimeError, match="timed out"):
         ExternalCommands().run_kubectl(["get", "snapshot", "x"])
 
 
@@ -227,7 +239,7 @@ def test_scan_component_passes_through_and_tags(monkeypatch):
 
     # the scan target/scanner/type must be exactly what we intend to run
     scan_report.assert_called_once_with(
-        image="registry.io/img:v1", scanner="acs", scan_type="image"
+        image="registry.io/img:v1", scanner="acs", scan_type="image", timeout=None
     )
     assert len(records) == 2
     # original scanner fields are preserved verbatim, plus konfluxComponent is added
@@ -235,6 +247,18 @@ def test_scan_component_passes_through_and_tags(monkeypatch):
     assert records[0]["advisoryId"] == "RHSA-2024:1234"
     assert records[0]["konfluxComponent"] == "my-component"
     assert all(r["konfluxComponent"] == "my-component" for r in records)
+
+
+def test_scan_component_forwards_timeout(monkeypatch):
+    report = MagicMock()
+    report.raw_result = mock_raw_result
+    scan_report = MagicMock(return_value=report)
+    monkeypatch.setattr(cve, "ScanReport", scan_report)
+
+    scan_component("my-component", "registry.io/img:v1", timeout=120)
+    scan_report.assert_called_once_with(
+        image="registry.io/img:v1", scanner="acs", scan_type="image", timeout=120
+    )
 
 
 def test_scan_component_preserves_unexpected_fields(monkeypatch):
@@ -569,7 +593,7 @@ CVE_SCRIPT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "lib
 
 def _fake_kubectl_run(snapshot):
     """Return a subprocess.run replacement that answers kubectl with a snapshot."""
-    def fake_run(cmd, check=False, capture_output=False, text=False):
+    def fake_run(cmd, check=False, capture_output=False, text=False, timeout=None):
         return MockCompletedProcess(returncode=0, stdout=json.dumps(snapshot), stderr="")
     return fake_run
 
@@ -603,13 +627,35 @@ def test_main_success_exit_0(monkeypatch, tmp_path, capsys):
     assert summary["rhsa"]["CRITICAL"] == []
 
 
+def test_main_fail_closed_success_omits_cve_scan(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("CVE_FAIL_OPEN", "false")
+    release = tmp_path / "release.json"
+    release.write_text(json.dumps(mock_release_data))
+
+    monkeypatch.setattr("subprocess.run", _fake_kubectl_run(mock_snapshot_data))
+    monkeypatch.setattr("shutil.which", lambda c: "/usr/bin/roxctl")
+    report = MagicMock()
+    report.raw_result = mock_raw_result
+    sys.modules['diffused.report'].ScanReport = MagicMock(return_value=report)
+    monkeypatch.setattr(cve.requests, "get", _mock_get([_errata("RHSA-2024:1234")]))
+
+    code = _run_main(monkeypatch, ["cve.py", "tenant", "--release", str(release)])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["rhsa"]["IMPORTANT"][0]["advisory"] == "RHSA-2024:1234"
+    # fail-closed mode must not emit the cve_scan diagnostics key
+    assert "cve_scan" not in out
+
+
 def test_main_expected_error_exit_1(monkeypatch):
     # missing release file -> FileNotFoundError -> exit(1)
+    monkeypatch.setenv("CVE_FAIL_OPEN", "false")
     code = _run_main(monkeypatch, ["cve.py", "--release", "/no/such/file.json"])
     assert code == 1
 
 
 def test_main_fails_closed_on_missing_rhsa_exit_1(monkeypatch, tmp_path):
+    monkeypatch.setenv("CVE_FAIL_OPEN", "false")
     release = tmp_path / "release.json"
     release.write_text(json.dumps(mock_release_data))
 
@@ -626,6 +672,7 @@ def test_main_fails_closed_on_missing_rhsa_exit_1(monkeypatch, tmp_path):
 
 
 def test_main_fails_closed_on_api_transport_error_exit_1(monkeypatch, tmp_path):
+    monkeypatch.setenv("CVE_FAIL_OPEN", "false")
     release = tmp_path / "release.json"
     release.write_text(json.dumps(mock_release_data))
 
@@ -646,6 +693,7 @@ def test_main_fails_closed_on_api_transport_error_exit_1(monkeypatch, tmp_path):
 
 
 def test_main_unexpected_error_exit_2(monkeypatch, tmp_path):
+    monkeypatch.setenv("CVE_FAIL_OPEN", "false")
     release = tmp_path / "release.json"
     release.write_text(json.dumps(mock_release_data))
 
@@ -655,4 +703,323 @@ def test_main_unexpected_error_exit_2(monkeypatch, tmp_path):
     monkeypatch.setattr("shutil.which", lambda c: "/usr/bin/roxctl")
 
     code = _run_main(monkeypatch, ["cve.py", "--release", str(release)])
+    assert code == 2
+
+
+# fail-open flag / time budget helpers
+
+def test_fail_open_enabled_default_true(monkeypatch):
+    monkeypatch.delenv("CVE_FAIL_OPEN", raising=False)
+    assert cve.fail_open_enabled() is True
+
+
+@pytest.mark.parametrize("val", ["false", "False", "0", "no", "off", " FALSE "])
+def test_fail_open_disabled_values(monkeypatch, val):
+    monkeypatch.setenv("CVE_FAIL_OPEN", val)
+    assert cve.fail_open_enabled() is False
+
+
+@pytest.mark.parametrize("val", ["true", "1", "yes", "typo"])
+def test_fail_open_enabled_for_non_disabling_values(monkeypatch, val):
+    monkeypatch.setenv("CVE_FAIL_OPEN", val)
+    assert cve.fail_open_enabled() is True
+
+
+def test_time_budget_default(monkeypatch):
+    monkeypatch.delenv("CVE_TIME_BUDGET_SECONDS", raising=False)
+    assert cve.time_budget_seconds() == 800.0
+
+
+def test_time_budget_custom(monkeypatch):
+    monkeypatch.setenv("CVE_TIME_BUDGET_SECONDS", "123")
+    assert cve.time_budget_seconds() == 123.0
+
+
+def test_time_budget_invalid_falls_back(monkeypatch):
+    monkeypatch.setenv("CVE_TIME_BUDGET_SECONDS", "notanumber")
+    assert cve.time_budget_seconds() == 800.0
+
+
+@pytest.mark.parametrize("val", ["inf", "-inf", "nan", "0", "-5", "-0.1"])
+def test_time_budget_rejects_non_finite_and_non_positive(monkeypatch, val):
+    # inf/nan parse as valid floats but would break the deadline math; zero/negative would
+    # silently disable scanning. All must fall back to the default.
+    monkeypatch.setenv("CVE_TIME_BUDGET_SECONDS", val)
+    assert cve.time_budget_seconds() == 800.0
+
+
+# fail-open collect(): per-component resilience, status, time budget
+
+def test_collect_fail_open_all_scanned_complete(monkeypatch):
+    _patch_collect(monkeypatch, ["cve.py", "--release", "r.json"])  # 2 default components
+    monkeypatch.setattr(cve, "scan_component", lambda n, i, timeout=None: [])
+    status = collect(cmd_runner=MagicMock(), fail_open=True)["scan_status"]
+    assert status["status"] == "complete"
+    assert status["components_requested"] == 2
+    assert status["components_scanned"] == 2
+    assert status["errors"] == []
+
+
+def test_collect_fail_open_skips_failing_component(monkeypatch):
+    comps = [
+        {"name": "good", "containerImage": "img1"},
+        {"name": "bad", "containerImage": "img2"},
+    ]
+    _patch_collect(monkeypatch, ["cve.py", "--release", "r.json"], components=comps)
+
+    def scan(name, image, timeout=None):
+        if name == "bad":
+            raise RuntimeError("scan failed: status=401")
+        return [{"cveId": "CVE-good", "konfluxComponent": name}]
+
+    monkeypatch.setattr(cve, "scan_component", scan)
+    result = collect(cmd_runner=MagicMock(), fail_open=True)
+    assert [r["konfluxComponent"] for r in result["cves"]] == ["good"]
+    status = result["scan_status"]
+    assert status["status"] == "partial"
+    assert status["components_scanned"] == 1
+    assert status["components_requested"] == 2
+    assert status["errors"] == [{"component": "bad", "message": "scan failed: status=401"}]
+
+
+def test_collect_fail_open_skips_missing_image(monkeypatch):
+    comps = [{"name": "noimg"}, {"name": "ok", "containerImage": "img"}]
+    _patch_collect(monkeypatch, ["cve.py", "--release", "r.json"], components=comps)
+    monkeypatch.setattr(cve, "scan_component", lambda n, i, timeout=None: [{"konfluxComponent": n}])
+    status = collect(cmd_runner=MagicMock(), fail_open=True)["scan_status"]
+    assert status["components_scanned"] == 1
+    assert status["status"] == "partial"
+    assert status["errors"][0]["component"] == "noimg"
+    assert "containerImage" in status["errors"][0]["message"]
+
+
+def test_collect_fail_open_all_fail_status_failed(monkeypatch):
+    _patch_collect(monkeypatch, ["cve.py", "--release", "r.json"])  # 2 default components
+
+    def boom(name, image, timeout=None):
+        raise RuntimeError("ACS unreachable")
+
+    monkeypatch.setattr(cve, "scan_component", boom)
+    result = collect(cmd_runner=MagicMock(), fail_open=True)
+    assert result["cves"] == []
+    status = result["scan_status"]
+    assert status["status"] == "failed"
+    assert status["components_scanned"] == 0
+    assert len(status["errors"]) == 2
+
+
+def test_collect_fail_open_no_components_does_not_raise(monkeypatch):
+    _patch_collect(monkeypatch, ["cve.py", "--release", "r.json"], components=[])
+    result = collect(cmd_runner=MagicMock(), fail_open=True)
+    assert result["cves"] == []
+    status = result["scan_status"]
+    assert status["status"] == "failed"
+    assert status["components_requested"] == 0
+    assert status["components_scanned"] == 0
+
+
+def test_collect_fail_open_time_budget_skips_remaining(monkeypatch):
+    comps = [
+        {"name": "c1", "containerImage": "img1"},
+        {"name": "c2", "containerImage": "img2"},
+    ]
+    _patch_collect(monkeypatch, ["cve.py", "--release", "r.json"], components=comps)
+    monkeypatch.setattr(cve, "scan_component", lambda n, i, timeout=None: [{"konfluxComponent": n}])
+    # one monotonic() per component guard: first under the deadline, second past it
+    times = iter([0.0, 100.0])
+    monkeypatch.setattr(cve.time, "monotonic", lambda: next(times))
+
+    result = collect(cmd_runner=MagicMock(), fail_open=True, deadline=50.0)
+    status = result["scan_status"]
+    assert status["components_scanned"] == 1
+    assert status["status"] == "partial"
+    assert status["errors"][0]["component"] == "c2"
+    assert "time budget" in status["errors"][0]["message"]
+
+
+def test_collect_fail_open_bounds_scan_to_remaining_budget(monkeypatch):
+    # A scan that starts under the deadline but would run past it is bounded to the
+    # remaining budget: diffused times it out, so it is recorded as an error and the
+    # overall budget stays an upper bound (this is what the between-iteration guard alone
+    # could not guarantee).
+    comps = [
+        {"name": "c1", "containerImage": "img1"},
+        {"name": "c2", "containerImage": "img2"},
+    ]
+    _patch_collect(monkeypatch, ["cve.py", "--release", "r.json"], components=comps)
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(cve.time, "monotonic", lambda: clock["t"])
+    calls = []
+
+    def scan(name, image, timeout=None):
+        calls.append((name, timeout))
+        duration = 500  # each scan would take 500s
+        if timeout is not None and duration > timeout:
+            clock["t"] += timeout  # diffused kills it at the timeout
+            raise RuntimeError("ACS Image scan timed out")
+        clock["t"] += duration
+        return [{"cveId": f"CVE-{name}", "konfluxComponent": name}]
+
+    monkeypatch.setattr(cve, "scan_component", scan)
+
+    result = collect(cmd_runner=MagicMock(), fail_open=True, deadline=800.0)
+    # c1: remaining 800 -> runs 500 and succeeds; c2: remaining 300 -> timed out at 300
+    assert [r["konfluxComponent"] for r in result["cves"]] == ["c1"]
+    assert calls == [("c1", 800), ("c2", 300)]
+    status = result["scan_status"]
+    assert status["status"] == "partial"
+    assert status["components_scanned"] == 1
+    assert status["errors"][0]["component"] == "c2"
+
+
+def test_collect_fail_open_skips_when_remaining_below_minimum(monkeypatch):
+    # Remaining budget below MIN_SCAN_BUDGET_SECONDS -> skip without starting a scan.
+    comps = [{"name": "c1", "containerImage": "img1"}]
+    _patch_collect(monkeypatch, ["cve.py", "--release", "r.json"], components=comps)
+    monkeypatch.setattr(cve.time, "monotonic", lambda: 0.0)
+    called = []
+    monkeypatch.setattr(cve, "scan_component", lambda *a, **k: called.append(a) or [])
+
+    result = collect(cmd_runner=MagicMock(), fail_open=True, deadline=0.5)
+    assert called == []  # scan never started
+    status = result["scan_status"]
+    assert status["status"] == "failed"
+    assert status["components_scanned"] == 0
+    assert "time budget" in status["errors"][0]["message"]
+
+
+# fail-open main(): always exit 0, emits rhsa + cve_scan
+
+def test_main_fail_open_success(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("CVE_FAIL_OPEN", "true")
+    release = tmp_path / "release.json"
+    release.write_text(json.dumps(mock_release_data))
+
+    monkeypatch.setattr("subprocess.run", _fake_kubectl_run(mock_snapshot_data))
+    monkeypatch.setattr("shutil.which", lambda c: "/usr/bin/roxctl")
+    report = MagicMock()
+    report.raw_result = mock_raw_result
+    sys.modules['diffused.report'].ScanReport = MagicMock(return_value=report)
+    monkeypatch.setattr(cve.requests, "get", _mock_get([_errata("RHSA-2024:1234")]))
+
+    code = _run_main(monkeypatch, ["cve.py", "tenant", "--release", str(release)])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["rhsa"]["IMPORTANT"][0]["advisory"] == "RHSA-2024:1234"
+    status = out["cve_scan"]
+    assert status["status"] == "complete"
+    assert status["components_requested"] == 2
+    assert status["components_scanned"] == 2
+    assert status["errors"] == []
+
+
+def test_main_fail_open_missing_release_file(monkeypatch, capsys):
+    monkeypatch.setenv("CVE_FAIL_OPEN", "true")
+    code = _run_main(monkeypatch, ["cve.py", "--release", "/no/such/file.json"])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["rhsa"] == {"CRITICAL": [], "IMPORTANT": []}
+    status = out["cve_scan"]
+    assert status["status"] == "failed"
+    assert status["components_scanned"] == 0
+    assert status["errors"][0]["component"] is None
+
+
+def test_main_fail_open_component_scan_failure_is_partial(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("CVE_FAIL_OPEN", "true")
+    release = tmp_path / "release.json"
+    release.write_text(json.dumps(mock_release_data))
+
+    monkeypatch.setattr("subprocess.run", _fake_kubectl_run(mock_snapshot_data))
+    monkeypatch.setattr("shutil.which", lambda c: "/usr/bin/roxctl")
+
+    good = MagicMock()
+    good.raw_result = mock_raw_result
+
+    def scanreport(**kwargs):
+        if kwargs["image"].endswith("def456"):  # component2
+            raise RuntimeError("scan failed: status=404")
+        return good
+
+    sys.modules['diffused.report'].ScanReport = MagicMock(side_effect=scanreport)
+    monkeypatch.setattr(cve.requests, "get", _mock_get([_errata("RHSA-2024:1234")]))
+
+    code = _run_main(monkeypatch, ["cve.py", "tenant", "--release", str(release)])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    status = out["cve_scan"]
+    assert status["status"] == "partial"
+    assert status["components_scanned"] == 1
+    assert any(e["component"] == "component2" and "404" in e["message"] for e in status["errors"])
+
+
+def test_main_fail_open_summary_failure_is_partial(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("CVE_FAIL_OPEN", "true")
+    release = tmp_path / "release.json"
+    release.write_text(json.dumps(mock_release_data))
+
+    monkeypatch.setattr("subprocess.run", _fake_kubectl_run(mock_snapshot_data))
+    monkeypatch.setattr("shutil.which", lambda c: "/usr/bin/roxctl")
+    report = MagicMock()
+    report.raw_result = mock_raw_result
+    sys.modules['diffused.report'].ScanReport = MagicMock(return_value=report)
+    # Security Data API returns no entry for the gating RHSA -> summarize() raises
+    monkeypatch.setattr(cve.requests, "get", _mock_get([]))
+
+    code = _run_main(monkeypatch, ["cve.py", "tenant", "--release", str(release)])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["rhsa"] == {"CRITICAL": [], "IMPORTANT": []}
+    status = out["cve_scan"]
+    # scanning itself completed (2 components) but summary building failed -> partial
+    assert status["status"] == "partial"
+    assert status["components_scanned"] == 2
+    assert any("summary failed" in e["message"] for e in status["errors"])
+
+
+def test_main_fail_open_time_budget_wired_through(monkeypatch, tmp_path, capsys):
+    # A budget below MIN_SCAN_BUDGET_SECONDS means no component ever has enough time to
+    # start, so every one is skipped. This fails if _run_fail_open stops threading the
+    # deadline into collect(). (0 is rejected by time_budget_seconds, so use a small value.)
+    monkeypatch.setenv("CVE_FAIL_OPEN", "true")
+    monkeypatch.setenv("CVE_TIME_BUDGET_SECONDS", "1")
+    release = tmp_path / "release.json"
+    release.write_text(json.dumps(mock_release_data))
+
+    monkeypatch.setattr("subprocess.run", _fake_kubectl_run(mock_snapshot_data))
+    monkeypatch.setattr("shutil.which", lambda c: "/usr/bin/roxctl")
+    # ScanReport must never be constructed because no scan should start
+    sys.modules['diffused.report'].ScanReport = MagicMock(
+        side_effect=AssertionError("no scan should start when the budget is exhausted")
+    )
+
+    code = _run_main(monkeypatch, ["cve.py", "tenant", "--release", str(release)])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["rhsa"] == {"CRITICAL": [], "IMPORTANT": []}
+    status = out["cve_scan"]
+    assert status["status"] == "failed"
+    assert status["components_scanned"] == 0
+    assert status["components_requested"] == 2
+    assert all("time budget" in e["message"] for e in status["errors"])
+    assert {e["component"] for e in status["errors"]} == {"component1", "component2"}
+
+
+def test_main_fail_open_invalid_args(monkeypatch, capsys):
+    # argparse raises SystemExit (a BaseException); fail-open must still exit 0 with a summary
+    monkeypatch.setenv("CVE_FAIL_OPEN", "true")
+    code = _run_main(monkeypatch, ["cve.py", "tenant"])  # missing required --release
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["rhsa"] == {"CRITICAL": [], "IMPORTANT": []}
+    status = out["cve_scan"]
+    assert status["status"] == "failed"
+    assert any("invalid invocation" in e["message"] for e in status["errors"])
+
+
+def test_main_fail_closed_invalid_args_exit_2(monkeypatch):
+    # fail-closed still surfaces a bad invocation as a non-zero exit
+    monkeypatch.setenv("CVE_FAIL_OPEN", "false")
+    code = _run_main(monkeypatch, ["cve.py", "tenant"])  # missing required --release
     assert code == 2
