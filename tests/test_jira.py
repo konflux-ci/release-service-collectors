@@ -282,3 +282,23 @@ def test_validate_jira_url_rejects_unresolvable_host(monkeypatch):
 def test_validate_jira_url_rejects_unsafe_hosts(url):
     with pytest.raises(SystemExit):
         lib.jira.validate_jira_url(url)
+
+
+@pytest.mark.parametrize("stderr", ["Error from server (NotFound): secret not found\n", "", None])
+def test_secret_lookup_failure(monkeypatch, capsys, stderr):
+    error = subprocess.CalledProcessError(1, ["kubectl"], output="private stdout", stderr=stderr)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        get_secret_data("tenant", "jira-collectors-secret")
+
+    assert caught.value is error
+    log = capsys.readouterr().err
+    assert "failed" in log
+    assert "private stdout" not in log
+    assert "None" not in log
+    if stderr:
+        assert stderr.strip() in log

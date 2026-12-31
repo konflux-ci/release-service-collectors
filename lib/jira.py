@@ -213,8 +213,9 @@ def get_secret_data(namespace, secret_name):
         cmd_str = " ".join(cmd)
         log(f"Running '{cmd_str}'")
         result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    except subprocess.CalledProcessError:
-        log(f"Command '{cmd_str}' failed, check exception for details")
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        log(f"Command '{cmd_str}' failed" + (f": {detail}" if detail else ""))
         raise
     except Exception as exc:
         log(f"Warning: Unknown error occurred when running command '{cmd_str}'")
